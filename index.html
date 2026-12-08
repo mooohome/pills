@@ -18,7 +18,8 @@ button:active{background:rgba(255,255,255,.3)}
 .dose.taken{background:rgba(255,255,255,.16)}
 .dose.taken .status{color:#fff;font-weight:600}
 .undo{font-size:13px;padding:6px 12px;border-radius:10px;background:rgba(0,0,0,.18);border:0}
-#summary{text-align:center;font-size:15px;color:#cfe2f5;padding:10px 8px calc(env(safe-area-inset-bottom,0px) + 10px)}
+#summary{text-align:center;font-size:15px;color:#cfe2f5;padding:10px 8px 0}
+#sync{text-align:center;font-size:13px;color:#ffe9a8;min-height:18px;padding:2px 8px calc(env(safe-area-inset-bottom,0px) + 8px)}
 #panel{position:fixed;inset:0;background:#245a94;display:none;flex-direction:column;padding:calc(env(safe-area-inset-top,0px) + 10px) 16px 16px;gap:6px;overflow:auto;z-index:5}
 #panel.on{display:flex}
 #panel h2{margin:0 0 8px;font-size:20px;text-align:center}
@@ -54,7 +55,7 @@ button:active{background:rgba(255,255,255,.3)}
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { getFirestore, doc, setDoc, collection, query, orderBy, limit, onSnapshot, documentId, serverTimestamp, deleteField } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { getFirestore, doc, setDoc, collection, query, orderBy, limit, onSnapshot, documentId, deleteField, Timestamp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 var ADMIN_UID = 'r2a6UAgZWhgIAfMVHbhaUHpFvwJ2';
 var app = initializeApp({
@@ -66,17 +67,60 @@ var app = initializeApp({
   appId: "1:1076484208899:web:2b3e9d152197ae590c1136"
 });
 var auth = getAuth(app), db = getFirestore(app);
-var days = {}, unsub = null, denied = false;
+var unsub = null, denied = false, syncFailed = false, flushing = false;
+
+var LS_KEY = 'pills-local-v1';
+var local = {dates:{}, dirty:{}};
+try { var raw = localStorage.getItem(LS_KEY); if(raw){ var p = JSON.parse(raw); if(p && p.dates && p.dirty) local = p; } } catch(e){}
+function saveLocal(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(local)); }catch(e){} }
+function dirtyCount(){ var n=0,k,s; for(k in local.dirty){ for(s in local.dirty[k]) n++; } return n; }
 
 var DAY_MS = 86400000;
 function key(d){ var m=String(d.getMonth()+1).padStart(2,'0'), day=String(d.getDate()).padStart(2,'0'); return d.getFullYear()+'-'+m+'-'+day; }
-function tlabel(ts){ if(!ts) return ''; var d=ts.toDate(); var h=d.getHours(), ap=h>=12?'PM':'AM'; h=h%12||12; return h+':'+String(d.getMinutes()).padStart(2,'0')+' '+ap; }
+function tlabel(ms){ if(!ms) return ''; var d=new Date(ms); var h=d.getHours(), ap=h>=12?'PM':'AM'; h=h%12||12; return h+':'+String(d.getMinutes()).padStart(2,'0')+' '+ap; }
 function dlabel(d){ var days=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'], mon=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']; return days[d.getDay()]+' '+d.getDate()+' '+mon[d.getMonth()]; }
 function both(x){ return x && x.morning && x.evening; }
 
 var appEl = document.getElementById('app');
 var centerEl = document.getElementById('center');
 var msgEl = document.getElementById('msg');
+
+function updateSyncLine(){
+  var el = document.getElementById('sync'); if(!el) return;
+  var n = dirtyCount();
+  if(n && syncFailed) el.textContent = 'Saved on this phone - sync failed, will retry';
+  else if(n) el.textContent = 'Saved on this phone, syncing later';
+  else el.textContent = '';
+}
+
+function isAdmin(){ var u = auth.currentUser; return u && u.uid === ADMIN_UID; }
+
+function flush(){
+  if(!isAdmin() || flushing) { updateSyncLine(); return; }
+  var jobs = [], k, s;
+  for(k in local.dirty){ for(s in local.dirty[k]) jobs.push({k:k, s:s, e:local.dirty[k][s]}); }
+  if(!jobs.length){ updateSyncLine(); return; }
+  flushing = true;
+  var i = 0;
+  function next(){
+    if(i >= jobs.length){ flushing = false; syncFailed = false; saveLocal(); updateSyncLine(); render(); return; }
+    var j = jobs[i++];
+    var payload = {};
+    payload[j.s] = (j.e.op === 'set') ? Timestamp.fromMillis(j.e.t) : deleteField();
+    setDoc(doc(db,'pill_days',j.k), payload, {merge:true}).then(function(){
+      var cur = local.dirty[j.k] && local.dirty[j.k][j.s];
+      if(cur && cur.op === j.e.op && cur.t === j.e.t){
+        delete local.dirty[j.k][j.s];
+        if(!Object.keys(local.dirty[j.k]).length) delete local.dirty[j.k];
+        saveLocal();
+      }
+      next();
+    }).catch(function(){
+      flushing = false; syncFailed = true; saveLocal(); updateSyncLine();
+    });
+  }
+  next();
+}
 
 function render(){
   var now = new Date(), todayKey = key(now);
@@ -91,6 +135,7 @@ function render(){
   document.getElementById('histbtn').style.visibility = 'visible';
   document.getElementById('outbtn').style.visibility = 'visible';
 
+  var days = local.dates;
   var streak = 0, cursor = new Date(now);
   if(!both(days[key(cursor)])) cursor = new Date(cursor.getTime()-DAY_MS);
   while(both(days[key(cursor)])){ streak++; cursor = new Date(cursor.getTime()-DAY_MS); }
@@ -123,6 +168,7 @@ function render(){
     row.querySelector('.t').textContent = mt+' · '+et;
     hl.appendChild(row);
   }
+  updateSyncLine();
 }
 
 function buildMain(){
@@ -141,29 +187,62 @@ function buildMain(){
   });
   var s = document.createElement('div'); s.id = 'summary';
   appEl.appendChild(s);
+  var sy = document.createElement('div'); sy.id = 'sync';
+  appEl.appendChild(sy);
 }
 
 function take(slot){
-  var k = key(new Date());
-  setDoc(doc(db,'pill_days',k), (slot==='morning'?{morning:serverTimestamp()}:{evening:serverTimestamp()}), {merge:true})
-    .catch(function(e){ msg('Could not save: '+e.code); });
+  var k = key(new Date()), t = Date.now();
+  var rec = local.dates[k] || (local.dates[k] = {});
+  if(rec[slot]) return;
+  rec[slot] = t;
+  (local.dirty[k] = local.dirty[k] || {})[slot] = {op:'set', t:t};
+  saveLocal(); render(); flush();
 }
+
 function untake(slot){
   var k = key(new Date());
-  setDoc(doc(db,'pill_days',k), (slot==='morning'?{morning:deleteField()}:{evening:deleteField()}), {merge:true})
-    .catch(function(e){ msg('Could not save: '+e.code); });
+  var rec = local.dates[k];
+  if(!rec || !rec[slot]) return;
+  var t = rec[slot];
+  delete rec[slot];
+  (local.dirty[k] = local.dirty[k] || {})[slot] = {op:'del', t:t};
+  saveLocal(); render(); flush();
 }
-function msg(t){ var m = document.getElementById('summary'); if(m) m.textContent = t; }
 
 function subscribe(){
-  if(unsub) unsub();
+  if(unsub) return;
   var q = query(collection(db,'pill_days'), orderBy(documentId(),'desc'), limit(21));
   unsub = onSnapshot(q, function(snap){
-    days = {};
-    snap.forEach(function(s){ days[s.id] = s.data(); });
-    render();
+    var seen = {};
+    snap.forEach(function(x){
+      var d = x.data(), rec = {};
+      if(d.morning && d.morning.toMillis) rec.morning = d.morning.toMillis();
+      if(d.evening && d.evening.toMillis) rec.evening = d.evening.toMillis();
+      seen[x.id] = rec;
+    });
+    var nd = {}, k, s;
+    for(k in seen){
+      var dd = local.dirty[k] || {}, m = {};
+      ['morning','evening'].forEach(function(s2){
+        if(dd[s2]){ if(dd[s2].op==='set') m[s2]=dd[s2].t; }
+        else if(seen[k][s2]) m[s2]=seen[k][s2];
+      });
+      if(m.morning || m.evening) nd[k] = m;
+    }
+    for(k in local.dates){
+      if(!(k in nd) && local.dirty[k]){
+        var m2 = {};
+        ['morning','evening'].forEach(function(s2){ var e = local.dirty[k][s2]; if(e && e.op==='set') m2[s2]=e.t; });
+        if(m2.morning || m2.evening) nd[k] = m2;
+      }
+    }
+    local.dates = nd;
+    saveLocal(); render();
   }, function(err){
-    if(err && err.code === 'permission-denied'){ denied = true; render(); }
+    if(err && err.code === 'permission-denied'){ denied = true; }
+    syncFailed = true;
+    render();
   });
 }
 
@@ -179,6 +258,10 @@ document.getElementById('outbtn').addEventListener('click', function(){ signOut(
 document.getElementById('histbtn').addEventListener('click', function(){ document.getElementById('panel').classList.add('on'); });
 document.getElementById('closebtn').addEventListener('click', function(){ document.getElementById('panel').classList.remove('on'); });
 
+window.addEventListener('online', function(){ flush(); });
+document.addEventListener('visibilitychange', function(){ if(!document.hidden) flush(); });
+setInterval(function(){ if(isAdmin() && dirtyCount()) flush(); }, 120000);
+
 onAuthStateChanged(auth, function(u){
   denied = false;
   if(u && u.uid !== ADMIN_UID){
@@ -190,7 +273,7 @@ onAuthStateChanged(auth, function(u){
   }
   document.getElementById('signform').style.display = '';
   centerEl.querySelector('.sub').textContent = 'Private app. Sign in to continue.';
-  if(u){ buildMain(); subscribe(); } else { if(unsub){unsub(); unsub=null;} days = {}; }
+  if(u){ buildMain(); subscribe(); flush(); } else { if(unsub){unsub(); unsub=null;} }
   render();
 });
 </script></body></html>
